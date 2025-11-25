@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import ytdl from '@distube/ytdl-core';
+import crypto from 'crypto';
 
 export const runtime = 'nodejs';
 export const maxDuration = 300; // 5 minutes
@@ -39,6 +40,21 @@ const ytdlOptions = {
 // RapidAPI configuration
 const RAPIDAPI_KEY = process.env.RAPIDAPI_KEY || 'cf5c0e8526mshf9862937a0971b1p1b74dfjsn0f328599cc88';
 const RAPIDAPI_HOST = 'youtube-mp36.p.rapidapi.com';
+const RAPIDAPI_USERNAME = process.env.RAPIDAPI_USERNAME || 'gautamkumar-kSWLRBqUn';
+
+// Helper function to calculate MD5 hash
+function calculateMD5(text: string): string {
+  return crypto.createHash('md5').update(text).digest('hex');
+}
+
+// Get X-RUN header value (MD5 of RapidAPI username) for whitelisting
+function getXRunHeader(): string | null {
+  if (!RAPIDAPI_USERNAME) {
+    console.warn('RAPIDAPI_USERNAME not set. 404 errors may occur. Please set RAPIDAPI_USERNAME environment variable.');
+    return null;
+  }
+  return calculateMD5(RAPIDAPI_USERNAME);
+}
 
 // Helper function to extract YouTube video ID from URL
 function extractVideoId(url: string): string | null {
@@ -235,95 +251,99 @@ export async function POST(request: NextRequest) {
     const rapidApiUrl = `https://youtube-mp36.p.rapidapi.com/dl?id=${videoId}&format=${format}`;
     
     try {
-      const rapidApiResponse = await fetch(rapidApiUrl, {
-        method: 'GET',
-        headers: {
-          'x-rapidapi-key': RAPIDAPI_KEY,
-          'x-rapidapi-host': RAPIDAPI_HOST,
-        },
-      });
-
-      if (!rapidApiResponse.ok) {
-        const errorText = await rapidApiResponse.text();
-        console.error('RapidAPI error response:', {
-          status: rapidApiResponse.status,
-          statusText: rapidApiResponse.statusText,
-          body: errorText,
-          url: rapidApiUrl,
-        });
-        
-        // If 404, provide more specific error
-        if (rapidApiResponse.status === 404) {
-          return NextResponse.json(
-            { error: 'Video not found or unavailable for download. Please check the video URL and try again.' },
-            { status: 404 }
-          );
-        }
-        
-        return NextResponse.json(
-          { error: `Download service error: ${rapidApiResponse.statusText}. Please try again later.` },
-          { status: rapidApiResponse.status }
-        );
-      }
-
-      const result = await rapidApiResponse.text();
-      let downloadUrl: string | null = null;
-
-      // Parse the response - could be JSON or direct download link
-      try {
-        const jsonResult = JSON.parse(result);
-        console.log('RapidAPI JSON response:', jsonResult);
-        
-        // Check common response formats
-        downloadUrl = jsonResult.link || jsonResult.downloadUrl || jsonResult.url || jsonResult.mp3 || jsonResult.mp4 || jsonResult[format];
-        
-        // If format is specified in response, prioritize it
-        if (format === 'mp3' && jsonResult.mp3) {
-          downloadUrl = jsonResult.mp3;
-        } else if (format === 'mp4' && jsonResult.mp4) {
-          downloadUrl = jsonResult.mp4;
-        }
-      } catch (parseError) {
-        // If not JSON, might be a direct download URL
-        console.log('RapidAPI non-JSON response:', result.substring(0, 200));
-        if (result.startsWith('http')) {
-          downloadUrl = result.trim();
-        }
-      }
-
-      if (!downloadUrl) {
-        // If no download URL found, the API might return the file directly
-        // Check if response is a file
-        const contentType = rapidApiResponse.headers.get('content-type');
-        console.log('No download URL found, checking if response is direct file. Content-Type:', contentType);
-        
-        if (contentType && (contentType.includes('video') || contentType.includes('audio') || contentType.includes('octet-stream'))) {
-          // Stream the file directly
-          const fileExtension = format === 'mp3' ? 'mp3' : 'mp4';
-          return new NextResponse(rapidApiResponse.body, {
+      // Function to fetch from RapidAPI with retry logic for "processing" status
+      const fetchDownloadLink = async (maxRetries = 10): Promise<{ link: string; status: string }> => {
+        for (let attempt = 0; attempt < maxRetries; attempt++) {
+          const rapidApiResponse = await fetch(rapidApiUrl, {
+            method: 'GET',
             headers: {
-              'Content-Type': contentType,
-              'Content-Disposition': `attachment; filename="${title}.${fileExtension}"`,
+              'x-rapidapi-key': RAPIDAPI_KEY,
+              'x-rapidapi-host': RAPIDAPI_HOST,
             },
           });
+
+          if (!rapidApiResponse.ok) {
+            const errorText = await rapidApiResponse.text();
+            console.error('RapidAPI error response:', {
+              status: rapidApiResponse.status,
+              statusText: rapidApiResponse.statusText,
+              body: errorText,
+              url: rapidApiUrl,
+            });
+            
+            throw new Error(`RapidAPI error: ${rapidApiResponse.statusText} (${rapidApiResponse.status})`);
+          }
+
+          const result = await rapidApiResponse.text();
+          let apiResponse: any;
+
+          // Parse the response according to API documentation: { "link": "MP3_URL", "msg": "...", "status": "ok" }
+          try {
+            apiResponse = JSON.parse(result);
+            console.log('RapidAPI JSON response:', { status: apiResponse.status, msg: apiResponse.msg });
+          } catch (parseError) {
+            // If not JSON, might be a direct download URL (legacy format)
+            if (result.startsWith('http')) {
+              return { link: result.trim(), status: 'ok' };
+            }
+            throw new Error('Invalid API response format');
+          }
+
+          // Check status according to API documentation
+          if (apiResponse.status === 'ok' && apiResponse.link) {
+            return { link: apiResponse.link, status: 'ok' };
+          } else if (apiResponse.status === 'processing') {
+            // Wait 1 second and retry as per API documentation
+            console.log(`Status is "processing", retrying in 1 second... (attempt ${attempt + 1}/${maxRetries})`);
+            await new Promise(resolve => setTimeout(resolve, 1000));
+            continue;
+          } else if (apiResponse.status === 'fail') {
+            throw new Error(apiResponse.msg || 'Conversion failed');
+          } else {
+            throw new Error(apiResponse.msg || 'Unknown API status');
+          }
         }
         
-        // Log the actual response for debugging
-        console.error('Download URL not found. Response:', result.substring(0, 500));
+        throw new Error('Max retries reached. Conversion is taking too long.');
+      };
+
+      // Get the download link with retry logic
+      const { link: downloadUrl } = await fetchDownloadLink();
+
+      if (!downloadUrl) {
         return NextResponse.json(
-          { error: 'Download link not found in API response. The video may not be available or the API format has changed.' },
+          { error: 'Download link not found in API response.' },
           { status: 404 }
         );
       }
 
       console.log('Download URL found:', downloadUrl.substring(0, 100) + '...');
       
+      // Prepare headers for MP3 file download
+      // Method 2: Add X-RUN header with MD5 of RapidAPI username to whitelist and fix 404
+      const xRunHeader = getXRunHeader();
+      const downloadHeaders: Record<string, string> = {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'Referer': 'https://youtube-mp36.p.rapidapi.com/',
+        'Origin': 'https://youtube-mp36.p.rapidapi.com',
+        'Accept': '*/*',
+        'Accept-Language': 'en-US,en;q=0.9',
+        'Accept-Encoding': 'gzip, deflate, br',
+        'Connection': 'keep-alive',
+        'Sec-Fetch-Dest': 'empty',
+        'Sec-Fetch-Mode': 'cors',
+        'Sec-Fetch-Site': 'cross-site',
+      };
+
+      // Add X-RUN header if RapidAPI username is configured (Method 2 for whitelisting)
+      if (xRunHeader) {
+        downloadHeaders['X-RUN'] = xRunHeader;
+        console.log('Added X-RUN header for whitelisting (MD5 of RapidAPI username)');
+      }
+      
       // Fetch the actual file from the download URL
       const fileResponse = await fetch(downloadUrl, {
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-          'Referer': 'https://www.youtube.com/',
-        },
+        headers: downloadHeaders,
       });
       
       if (!fileResponse.ok) {
@@ -331,7 +351,17 @@ export async function POST(request: NextRequest) {
           status: fileResponse.status,
           statusText: fileResponse.statusText,
           url: downloadUrl.substring(0, 100),
+          headers: Object.fromEntries(fileResponse.headers.entries()),
         });
+        
+        // If 404, provide helpful error message about whitelisting
+        if (fileResponse.status === 404) {
+          return NextResponse.json(
+            { error: 'Download link returned 404. This may be due to security restrictions. Please check the API whitelist settings or try again.' },
+            { status: 404 }
+          );
+        }
+        
         return NextResponse.json(
           { error: `Failed to download file: ${fileResponse.statusText} (${fileResponse.status})` },
           { status: fileResponse.status }

@@ -4,7 +4,15 @@ import ytdl from '@distube/ytdl-core';
 export const runtime = 'nodejs';
 export const maxDuration = 300; // 5 minutes
 
-// Configure ytdl options to avoid bot detection
+// Prevent ytdl-core from writing debug files to file system (serverless environments)
+// Set environment variable to disable debug file saving
+if (typeof process !== 'undefined') {
+  process.env.YTDL_NO_UPDATE_CHECK = '1';
+  // Prevent file system writes by disabling debug mode globally
+  process.env.DEBUG = '';
+}
+
+// Configure ytdl options to avoid bot detection and prevent file system writes
 const ytdlOptions = {
   requestOptions: {
     headers: {
@@ -24,6 +32,8 @@ const ytdlOptions = {
       'Cache-Control': 'max-age=0',
     },
   },
+  // Disable debug file saving to prevent EROFS errors in serverless environments
+  debug: false,
 };
 
 // RapidAPI configuration
@@ -187,25 +197,42 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    // Get video info for title (still use ytdl for metadata)
+    // Get video info for title - use oEmbed fallback to avoid file system writes
     let title = 'video';
     try {
-      const info = await ytdl.getInfo(url, ytdlOptions);
-      title = info.videoDetails.title.replace(/[^a-z0-9]/gi, '_').substring(0, 100);
+      // Try oEmbed first (no file system writes)
+      try {
+        const oEmbedUrl = `https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${videoId}&format=json`;
+        const oEmbedResponse = await fetch(oEmbedUrl, {
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+          },
+        });
+        if (oEmbedResponse.ok) {
+          const oEmbedData = await oEmbedResponse.json();
+          title = (oEmbedData.title || 'video').replace(/[^a-z0-9]/gi, '_').substring(0, 100);
+        }
+      } catch (oEmbedError) {
+        // Fall back to ytdl if oEmbed fails
+        try {
+          const info = await ytdl.getInfo(url, ytdlOptions);
+          title = info.videoDetails.title.replace(/[^a-z0-9]/gi, '_').substring(0, 100);
+        } catch (ytdlError: any) {
+          // Ignore EROFS errors (file system write errors) - they're expected in serverless
+          if (ytdlError.code !== 'EROFS') {
+            console.warn('Could not fetch video info, using default title:', ytdlError.message);
+          }
+        }
+      }
     } catch (infoError: any) {
-      console.warn('Could not fetch video info, using default title:', infoError);
-      // If bot detection error, log it but continue with default title
-      if (
-        infoError.message?.includes('Sign in to confirm') ||
-        infoError.message?.includes('not a bot') ||
-        infoError.statusCode === 403
-      ) {
-        console.error('Bot detection triggered when fetching video title');
+      // Ignore errors and use default title
+      if (infoError.code !== 'EROFS') {
+        console.warn('Could not fetch video info, using default title:', infoError.message);
       }
     }
 
-    // Call RapidAPI to get download link
-    const rapidApiUrl = `https://youtube-mp36.p.rapidapi.com/dl?id=${videoId}`;
+    // Call RapidAPI to get download link - include format in URL
+    const rapidApiUrl = `https://youtube-mp36.p.rapidapi.com/dl?id=${videoId}&format=${format}`;
     
     try {
       const rapidApiResponse = await fetch(rapidApiUrl, {
@@ -218,7 +245,21 @@ export async function POST(request: NextRequest) {
 
       if (!rapidApiResponse.ok) {
         const errorText = await rapidApiResponse.text();
-        console.error('RapidAPI error:', errorText);
+        console.error('RapidAPI error response:', {
+          status: rapidApiResponse.status,
+          statusText: rapidApiResponse.statusText,
+          body: errorText,
+          url: rapidApiUrl,
+        });
+        
+        // If 404, provide more specific error
+        if (rapidApiResponse.status === 404) {
+          return NextResponse.json(
+            { error: 'Video not found or unavailable for download. Please check the video URL and try again.' },
+            { status: 404 }
+          );
+        }
+        
         return NextResponse.json(
           { error: `Download service error: ${rapidApiResponse.statusText}. Please try again later.` },
           { status: rapidApiResponse.status }
@@ -231,17 +272,20 @@ export async function POST(request: NextRequest) {
       // Parse the response - could be JSON or direct download link
       try {
         const jsonResult = JSON.parse(result);
-        // Check common response formats
-        downloadUrl = jsonResult.link || jsonResult.downloadUrl || jsonResult.url || jsonResult.mp3 || jsonResult.mp4;
+        console.log('RapidAPI JSON response:', jsonResult);
         
-        // If format is specified in response, use it
+        // Check common response formats
+        downloadUrl = jsonResult.link || jsonResult.downloadUrl || jsonResult.url || jsonResult.mp3 || jsonResult.mp4 || jsonResult[format];
+        
+        // If format is specified in response, prioritize it
         if (format === 'mp3' && jsonResult.mp3) {
           downloadUrl = jsonResult.mp3;
         } else if (format === 'mp4' && jsonResult.mp4) {
           downloadUrl = jsonResult.mp4;
         }
-      } catch {
+      } catch (parseError) {
         // If not JSON, might be a direct download URL
+        console.log('RapidAPI non-JSON response:', result.substring(0, 200));
         if (result.startsWith('http')) {
           downloadUrl = result.trim();
         }
@@ -251,7 +295,9 @@ export async function POST(request: NextRequest) {
         // If no download URL found, the API might return the file directly
         // Check if response is a file
         const contentType = rapidApiResponse.headers.get('content-type');
-        if (contentType && (contentType.includes('video') || contentType.includes('audio'))) {
+        console.log('No download URL found, checking if response is direct file. Content-Type:', contentType);
+        
+        if (contentType && (contentType.includes('video') || contentType.includes('audio') || contentType.includes('octet-stream'))) {
           // Stream the file directly
           const fileExtension = format === 'mp3' ? 'mp3' : 'mp4';
           return new NextResponse(rapidApiResponse.body, {
@@ -262,18 +308,32 @@ export async function POST(request: NextRequest) {
           });
         }
         
+        // Log the actual response for debugging
+        console.error('Download URL not found. Response:', result.substring(0, 500));
         return NextResponse.json(
-          { error: 'Download link not found in API response. The video may not be available.' },
+          { error: 'Download link not found in API response. The video may not be available or the API format has changed.' },
           { status: 404 }
         );
       }
 
+      console.log('Download URL found:', downloadUrl.substring(0, 100) + '...');
+      
       // Fetch the actual file from the download URL
-      const fileResponse = await fetch(downloadUrl);
+      const fileResponse = await fetch(downloadUrl, {
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+          'Referer': 'https://www.youtube.com/',
+        },
+      });
       
       if (!fileResponse.ok) {
+        console.error('File download failed:', {
+          status: fileResponse.status,
+          statusText: fileResponse.statusText,
+          url: downloadUrl.substring(0, 100),
+        });
         return NextResponse.json(
-          { error: `Failed to download file: ${fileResponse.statusText}` },
+          { error: `Failed to download file: ${fileResponse.statusText} (${fileResponse.status})` },
           { status: fileResponse.status }
         );
       }
@@ -357,18 +417,45 @@ export async function GET(request: NextRequest) {
       );
     }
 
-    // Try to get video info using ytdl first
+    // Try to get video info - use oEmbed first to avoid file system writes
     try {
-      const info = await ytdl.getInfo(url, ytdlOptions);
-    
-    return NextResponse.json({
-      title: info.videoDetails.title,
-      thumbnail: info.videoDetails.thumbnails[0]?.url || '',
-        duration: String(info.videoDetails.lengthSeconds || '0'),
-      author: info.videoDetails.author.name,
-    });
+      // Try oEmbed first (no file system writes, works in serverless)
+      try {
+        const fallbackInfo = await getVideoInfoFallback(videoId);
+        return NextResponse.json({
+          ...fallbackInfo,
+          // Note: duration might be 0, but at least we get title, thumbnail, and author
+        });
+      } catch (oEmbedError) {
+        // If oEmbed fails, try ytdl as fallback
+        console.log('oEmbed failed, trying ytdl.getInfo');
+        const info = await ytdl.getInfo(url, ytdlOptions);
+        
+        return NextResponse.json({
+          title: info.videoDetails.title,
+          thumbnail: info.videoDetails.thumbnails[0]?.url || '',
+          duration: String(info.videoDetails.lengthSeconds || '0'),
+          author: info.videoDetails.author.name,
+        });
+      }
     } catch (ytdlError: any) {
-      console.error('ytdl.getInfo error:', ytdlError);
+      console.error('Both methods failed. ytdl error:', ytdlError);
+      
+      // Ignore EROFS errors (file system write errors) - they're expected in serverless
+      if (ytdlError.code === 'EROFS') {
+        // Try oEmbed one more time
+        try {
+          const fallbackInfo = await getVideoInfoFallback(videoId);
+          return NextResponse.json({
+            ...fallbackInfo,
+          });
+        } catch (finalError) {
+          return NextResponse.json(
+            { error: 'Failed to get video info. Please try again later.' },
+            { status: 500 }
+          );
+        }
+      }
       
       // Check for bot detection errors
       const errorMessage = ytdlError.message || ytdlError.toString() || '';
@@ -381,35 +468,22 @@ export async function GET(request: NextRequest) {
         ytdlError.cause?.statusCode === 403
       );
 
-      // Try fallback method using oEmbed API
-      try {
-        console.log('Attempting fallback method using oEmbed API');
-        const fallbackInfo = await getVideoInfoFallback(videoId);
-        
-        return NextResponse.json({
-          ...fallbackInfo,
-          // Note: duration might be 0, but at least we get title, thumbnail, and author
-        });
-      } catch (fallbackError: any) {
-        console.error('Fallback also failed:', fallbackError);
-        
-        // If both methods fail, return appropriate error
-        if (isBotDetection) {
-          return NextResponse.json(
-            { 
-              error: 'YouTube is blocking automated requests. Please try again later or try a different video.' 
-            },
-            { status: 403 }
-          );
-        }
-        
+      // If both methods fail, return appropriate error
+      if (isBotDetection) {
         return NextResponse.json(
           { 
-            error: `Failed to get video info: ${ytdlError.message || 'Unknown error'}. Please try again later.` 
+            error: 'YouTube is blocking automated requests. Please try again later or try a different video.' 
           },
-          { status: 500 }
+          { status: 403 }
         );
       }
+      
+      return NextResponse.json(
+        { 
+          error: `Failed to get video info: ${ytdlError.message || 'Unknown error'}. Please try again later.` 
+        },
+        { status: 500 }
+      );
     }
   } catch (error: any) {
     console.error('Unexpected error in GET handler:', error);

@@ -4,6 +4,28 @@ import ytdl from '@distube/ytdl-core';
 export const runtime = 'nodejs';
 export const maxDuration = 300; // 5 minutes
 
+// Configure ytdl options to avoid bot detection
+const ytdlOptions = {
+  requestOptions: {
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+      'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8',
+      'Accept-Language': 'en-US,en;q=0.9',
+      'Accept-Encoding': 'gzip, deflate, br',
+      'Referer': 'https://www.youtube.com/',
+      'Origin': 'https://www.youtube.com',
+      'DNT': '1',
+      'Connection': 'keep-alive',
+      'Upgrade-Insecure-Requests': '1',
+      'Sec-Fetch-Dest': 'document',
+      'Sec-Fetch-Mode': 'navigate',
+      'Sec-Fetch-Site': 'same-origin',
+      'Sec-Fetch-User': '?1',
+      'Cache-Control': 'max-age=0',
+    },
+  },
+};
+
 // RapidAPI configuration
 const RAPIDAPI_KEY = process.env.RAPIDAPI_KEY || 'cf5c0e8526mshf9862937a0971b1p1b74dfjsn0f328599cc88';
 const RAPIDAPI_HOST = 'youtube-mp36.p.rapidapi.com';
@@ -168,10 +190,18 @@ export async function POST(request: NextRequest) {
     // Get video info for title (still use ytdl for metadata)
     let title = 'video';
     try {
-      const info = await ytdl.getInfo(url);
+      const info = await ytdl.getInfo(url, ytdlOptions);
       title = info.videoDetails.title.replace(/[^a-z0-9]/gi, '_').substring(0, 100);
-    } catch (infoError) {
+    } catch (infoError: any) {
       console.warn('Could not fetch video info, using default title:', infoError);
+      // If bot detection error, log it but continue with default title
+      if (
+        infoError.message?.includes('Sign in to confirm') ||
+        infoError.message?.includes('not a bot') ||
+        infoError.statusCode === 403
+      ) {
+        console.error('Bot detection triggered when fetching video title');
+      }
     }
 
     // Call RapidAPI to get download link
@@ -296,7 +326,7 @@ export async function GET(request: NextRequest) {
     }
 
     // Get video info
-    const info = await ytdl.getInfo(url);
+    const info = await ytdl.getInfo(url, ytdlOptions);
     
     return NextResponse.json({
       title: info.videoDetails.title,
@@ -306,6 +336,25 @@ export async function GET(request: NextRequest) {
     });
   } catch (error: any) {
     console.error('Info error:', error);
+    
+    // Check for bot detection errors
+    const errorMessage = error.message || error.toString() || '';
+    if (
+      errorMessage.includes('Sign in to confirm') ||
+      errorMessage.includes('not a bot') ||
+      errorMessage.includes('verify you') ||
+      errorMessage.includes('captcha') ||
+      error.statusCode === 403 ||
+      error.cause?.statusCode === 403
+    ) {
+      return NextResponse.json(
+        { 
+          error: 'YouTube is blocking automated requests. This may be due to bot detection. Please try again later or contact support if the issue persists.' 
+        },
+        { status: 403 }
+      );
+    }
+    
     return NextResponse.json(
       { error: error.message || 'Failed to get video info' },
       { status: 500 }

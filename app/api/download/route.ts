@@ -305,6 +305,37 @@ export async function POST(request: NextRequest) {
   }
 }
 
+// Fallback function to get video info using YouTube oEmbed API
+async function getVideoInfoFallback(videoId: string) {
+  try {
+    const oEmbedUrl = `https://www.youtube.com/oembed?url=https://www.youtube.com/watch?v=${videoId}&format=json`;
+    const response = await fetch(oEmbedUrl, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+      },
+    });
+
+    if (!response.ok) {
+      throw new Error('oEmbed API failed');
+    }
+
+    const data = await response.json();
+    
+    // Extract thumbnail URL from oEmbed HTML or construct it
+    const thumbnailUrl = `https://img.youtube.com/vi/${videoId}/maxresdefault.jpg`;
+    
+    return {
+      title: data.title || 'Video',
+      thumbnail: thumbnailUrl,
+      duration: '0', // oEmbed doesn't provide duration, but we return string to match API
+      author: data.author_name || 'Unknown',
+    };
+  } catch (fallbackError) {
+    console.error('Fallback oEmbed error:', fallbackError);
+    throw fallbackError;
+  }
+}
+
 export async function GET(request: NextRequest) {
   try {
     const searchParams = request.nextUrl.searchParams;
@@ -317,44 +348,71 @@ export async function GET(request: NextRequest) {
       );
     }
 
-    // Validate YouTube URL
-    if (!ytdl.validateURL(url)) {
+    // Extract video ID first
+    const videoId = extractVideoId(url);
+    if (!videoId) {
       return NextResponse.json(
         { error: 'Invalid YouTube URL' },
         { status: 400 }
       );
     }
 
-    // Get video info
-    const info = await ytdl.getInfo(url, ytdlOptions);
+    // Try to get video info using ytdl first
+    try {
+      const info = await ytdl.getInfo(url, ytdlOptions);
     
     return NextResponse.json({
       title: info.videoDetails.title,
       thumbnail: info.videoDetails.thumbnails[0]?.url || '',
-      duration: info.videoDetails.lengthSeconds,
+        duration: String(info.videoDetails.lengthSeconds || '0'),
       author: info.videoDetails.author.name,
     });
-  } catch (error: any) {
-    console.error('Info error:', error);
-    
-    // Check for bot detection errors
-    const errorMessage = error.message || error.toString() || '';
-    if (
-      errorMessage.includes('Sign in to confirm') ||
-      errorMessage.includes('not a bot') ||
-      errorMessage.includes('verify you') ||
-      errorMessage.includes('captcha') ||
-      error.statusCode === 403 ||
-      error.cause?.statusCode === 403
-    ) {
-      return NextResponse.json(
-        { 
-          error: 'YouTube is blocking automated requests. This may be due to bot detection. Please try again later or contact support if the issue persists.' 
-        },
-        { status: 403 }
+    } catch (ytdlError: any) {
+      console.error('ytdl.getInfo error:', ytdlError);
+      
+      // Check for bot detection errors
+      const errorMessage = ytdlError.message || ytdlError.toString() || '';
+      const isBotDetection = (
+        errorMessage.includes('Sign in to confirm') ||
+        errorMessage.includes('not a bot') ||
+        errorMessage.includes('verify you') ||
+        errorMessage.includes('captcha') ||
+        ytdlError.statusCode === 403 ||
+        ytdlError.cause?.statusCode === 403
       );
+
+      // Try fallback method using oEmbed API
+      try {
+        console.log('Attempting fallback method using oEmbed API');
+        const fallbackInfo = await getVideoInfoFallback(videoId);
+        
+        return NextResponse.json({
+          ...fallbackInfo,
+          // Note: duration might be 0, but at least we get title, thumbnail, and author
+        });
+      } catch (fallbackError: any) {
+        console.error('Fallback also failed:', fallbackError);
+        
+        // If both methods fail, return appropriate error
+        if (isBotDetection) {
+          return NextResponse.json(
+            { 
+              error: 'YouTube is blocking automated requests. Please try again later or try a different video.' 
+            },
+            { status: 403 }
+          );
+        }
+        
+        return NextResponse.json(
+          { 
+            error: `Failed to get video info: ${ytdlError.message || 'Unknown error'}. Please try again later.` 
+          },
+          { status: 500 }
+        );
+      }
     }
-    
+  } catch (error: any) {
+    console.error('Unexpected error in GET handler:', error);
     return NextResponse.json(
       { error: error.message || 'Failed to get video info' },
       { status: 500 }
